@@ -7,14 +7,10 @@ import zipfile
 from tkinter import filedialog
 import queue
 from threading import Thread, Lock
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
 
 # ================= CONFIG =================
-DOWNLOAD_FOLDER = r"D:\in"
+DEFAULT_FOLDER = r"D:\in"
 ALBUM_PREFIX = "telegram@rauhong"
-BUFFER_WINDOW = 0.8
-SCAN_INTERVAL = 1.5
 
 MEDIA_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
@@ -26,8 +22,7 @@ BG_MAIN = "#0d1117"
 BG_PANEL = "#161b22"
 BG_LOG = "#0a0e14"
 BG_BTN = "#21262d"
-BG_AUTO = "#238636"
-BG_MANU = "#1f6feb"
+BG_RUN = "#238636"
 ACCENT = "#58a6ff"
 SUCCESS = "#3fb950"
 ERROR = "#f85149"
@@ -37,34 +32,28 @@ FG = "#e6edf3"
 BORDER = "#30363d"
 
 # ================= GLOBAL =================
-def _resolve_start_folder():
-    """Trả về DOWNLOAD_FOLDER nếu tạo được, không thì fallback về Desktop/Downloads."""
+def _default_browse_folder():
     for folder in [
-        DOWNLOAD_FOLDER,
+        DEFAULT_FOLDER,
         os.path.join(os.path.expanduser("~"), "Downloads"),
         os.path.expanduser("~"),
     ]:
-        try:
-            os.makedirs(folder, exist_ok=True)
+        if os.path.isdir(folder):
             return folder
-        except Exception:
-            continue
     return os.getcwd()
 
 
-watch_folder = _resolve_start_folder()
-auto_mode = True
+browse_folder = _default_browse_folder()
+watch_folder = ""
+album_counter = 0
+is_running = False
 
 pending_albums = []
-album_counter = 0
 log_queue = queue.Queue()
 
 album_lock = Lock()
 rename_lock = Lock()
-scan_lock = Lock()
-
-detected_items = {}
-buffer_lock = Lock()
+run_lock = Lock()
 
 # ================= UTIL =================
 def log(msg, tag="info"):
@@ -142,10 +131,20 @@ def extract_zip(zip_path, dest_folder):
         archive.extractall(dest_folder)
 
 
+def get_next_album_id(folder):
+    max_id = 0
+    try:
+        for name in os.listdir(folder):
+            match = re.match(r"^(\d{5})-5-", name)
+            if match:
+                max_id = max(max_id, int(match.group(1)))
+    except Exception:
+        pass
+    return max_id
+
+
 # ================= SCAN =================
-def scan_album_items(folder=None):
-    """Quét thư mục gốc: mỗi folder hoặc zip (theo basename) = 1 album."""
-    folder = folder or watch_folder
+def scan_album_items(folder):
     items = {}
 
     try:
@@ -181,24 +180,14 @@ def scan_album_items(folder=None):
     return result
 
 
-def merge_detected_items():
-    with buffer_lock:
-        snapshot = dict(detected_items)
-        detected_items.clear()
-    return snapshot
-
-
-def queue_albums(items, source):
+def queue_albums(items):
     global album_counter
     if not items:
         return 0
 
     added = 0
     with album_lock:
-        queued = {album["basename"] for album in pending_albums}
         for item in items:
-            if item["basename"] in queued:
-                continue
             album_counter += 1
             pending_albums.append(
                 {
@@ -206,26 +195,21 @@ def queue_albums(items, source):
                     "basename": item["basename"],
                     "folder": item.get("folder"),
                     "zip": item.get("zip"),
-                    "source": source,
                 }
             )
-            queued.add(item["basename"])
             added += 1
-            log(
-                f"📸  Album {album_counter:05}  [{item['basename']}]  ({source})",
-                "queue",
-            )
+            log(f"📸  Album {album_counter:05}  [{item['basename']}]", "queue")
     return added
 
 
 # ================= PROCESS =================
-def resolve_work_folder(album):
+def resolve_work_folder(album, root_folder):
     basename = album["basename"]
     folder_path = album.get("folder")
     zip_path = album.get("zip")
 
     if zip_path and os.path.isfile(zip_path):
-        target_folder = folder_path or os.path.join(watch_folder, basename)
+        target_folder = folder_path or os.path.join(root_folder, basename)
         try:
             log(f"📦  Giải nén  {os.path.basename(zip_path)}", "info")
             extract_zip(zip_path, target_folder)
@@ -240,16 +224,13 @@ def resolve_work_folder(album):
     return None
 
 
-def process_album(album):
-    global watch_folder
-
+def process_album(album, root_folder):
     album_id = album["id"]
     basename = album["basename"]
-    source = album.get("source", "auto")
     folder_path = album.get("folder")
     zip_path = album.get("zip")
 
-    work_folder = resolve_work_folder(album)
+    work_folder = resolve_work_folder(album, root_folder)
     if not work_folder:
         log(f"❌  Không tìm thấy folder cho album  {basename}", "error")
         return
@@ -258,11 +239,11 @@ def process_album(album):
     if not media_files:
         log(f"⚠  Album {basename}: không có media", "warn")
     else:
-        prefix = f"{album_id:05}-5-{source}-{ALBUM_PREFIX}"
+        prefix = f"{album_id:05}-5-run-{ALBUM_PREFIX}"
         for idx, src in enumerate(media_files, 1):
             wait_until_unlocked(src)
             ext = os.path.splitext(src)[1]
-            dst = os.path.join(watch_folder, f"{prefix}_{idx}{ext}")
+            dst = os.path.join(root_folder, f"{prefix}_{idx}{ext}")
             rel = os.path.relpath(src, work_folder)
             new_path = safe_move(src, dst)
             if new_path:
@@ -291,153 +272,74 @@ def process_album(album):
     log(f"🎉  Album {album_id:05}  ({basename})  xong", "done")
 
 
-# ================= WORKER =================
 def album_worker():
+    global is_running
     while True:
         album = None
+        root_folder = None
         with album_lock:
             if pending_albums:
                 album = pending_albums.pop(0)
-        if album:
-            process_album(album)
+                root_folder = watch_folder
+        if album and root_folder:
+            process_album(album, root_folder)
+        else:
+            with run_lock:
+                with album_lock:
+                    if not pending_albums:
+                        is_running = False
         time.sleep(0.1)
 
 
-def folder_scanner():
-    while True:
-        time.sleep(SCAN_INTERVAL)
-        if not auto_mode:
-            continue
+def start_run():
+    global watch_folder, album_counter, is_running, browse_folder
 
-        merged = merge_detected_items()
-        scanned = scan_album_items()
+    if not watch_folder or not os.path.isdir(watch_folder):
+        log("ℹ  Chọn thư mục trước khi chạy", "warn")
+        return
 
-        if merged:
-            merged_items = []
-            for basename in sorted(merged.keys(), key=natural_sort_key):
-                entry = merged[basename]
-                scanned_match = next((x for x in scanned if x["basename"] == basename), None)
-                merged_items.append(
-                    {
-                        "basename": basename,
-                        "folder": entry.get("folder") or (scanned_match or {}).get("folder"),
-                        "zip": entry.get("zip") or (scanned_match or {}).get("zip"),
-                    }
-                )
-            queue_albums(merged_items, "auto")
-        elif scanned:
-            queue_albums(scanned, "auto")
-
-
-def buffer_flush():
-    while True:
-        time.sleep(BUFFER_WINDOW)
-        if not auto_mode:
-            continue
-        merged = merge_detected_items()
-        if not merged:
-            continue
-        items = []
-        for basename in sorted(merged.keys(), key=natural_sort_key):
-            entry = merged[basename]
-            items.append(
-                {
-                    "basename": basename,
-                    "folder": entry.get("folder"),
-                    "zip": entry.get("zip"),
-                }
-            )
-        queue_albums(items, "auto")
-
-
-# ================= WATCHDOG =================
-class WatchHandler(FileSystemEventHandler):
-    def _register(self, path, kind):
-        if os.path.dirname(path) != watch_folder:
+    with run_lock:
+        if is_running:
+            log("ℹ  Đang xử lý, vui lòng chờ...", "warn")
             return
-        name = os.path.basename(path)
-        if name.startswith(".") or is_processed_name(name) or is_temp_name(name):
-            return
+        is_running = True
 
-        if kind == "zip":
-            basename = os.path.splitext(name)[0]
-        else:
-            basename = name
-
-        with buffer_lock:
-            entry = detected_items.setdefault(basename, {})
-            if kind == "zip":
-                entry["zip"] = path
-            else:
-                entry["folder"] = path
-
-    def on_created(self, event):
-        path = event.src_path
-        if event.is_directory:
-            self._register(path, "folder")
-        elif path.lower().endswith(".zip"):
-            self._register(path, "zip")
-
-    def on_moved(self, event):
-        path = event.dest_path
-        if event.is_directory:
-            self._register(path, "folder")
-        elif path.lower().endswith(".zip"):
-            self._register(path, "zip")
-
-
-# ================= MANUAL =================
-def manual_process():
-    items = scan_album_items()
+    items = scan_album_items(watch_folder)
     if not items:
+        with run_lock:
+            is_running = False
         log("ℹ  Không có folder/zip nào để xử lý", "info")
         return
-    queue_albums([items[0]], "manu")
 
-
-def process_all_now():
-    items = scan_album_items()
-    if not items:
-        log("ℹ  Không có folder/zip nào để xử lý", "info")
-        return
-    queue_albums(items, "manu")
+    album_counter = get_next_album_id(watch_folder)
+    browse_folder = watch_folder
+    log(f"▶  Bắt đầu  {len(items)} album  →  {watch_folder}", "info")
+    queue_albums(items)
 
 
 # ================= GUI =================
 def run_gui():
-    global auto_mode, watch_folder
+    global watch_folder, browse_folder
 
     root = tk.Tk()
-    root.title("AUTO RENAME — Folder / ZIP Album")
+    root.title("FOLDER RENAME — Album Tool")
     root.geometry("960x620")
     root.configure(bg=BG_MAIN)
     root.minsize(700, 420)
 
-    observer_ref = {"obs": None}
-
-    def start_observer(folder):
-        if observer_ref["obs"]:
-            try:
-                observer_ref["obs"].stop()
-                observer_ref["obs"].join(timeout=2)
-            except Exception:
-                pass
-        obs = Observer()
-        obs.schedule(WatchHandler(), folder, recursive=False)
-        obs.start()
-        observer_ref["obs"] = obs
+    ui = {"run_btn": None, "folder_var": None}
 
     def pick_folder(_event=None):
-        global watch_folder
-        chosen = filedialog.askdirectory(title="Chọn thư mục theo dõi", initialdir=watch_folder)
+        global watch_folder, browse_folder
+        chosen = filedialog.askdirectory(
+            title="Chọn thư mục làm việc",
+            initialdir=watch_folder or browse_folder,
+        )
         if not chosen:
             return
         watch_folder = os.path.normpath(chosen)
-        os.makedirs(watch_folder, exist_ok=True)
-        with buffer_lock:
-            detected_items.clear()
-        folder_var.set(watch_folder)
-        start_observer(watch_folder)
+        browse_folder = watch_folder
+        ui["folder_var"].set(watch_folder)
         log(f"📂  Thư mục →  {watch_folder}", "info")
 
     hdr = tk.Frame(root, bg=BG_PANEL, height=54)
@@ -446,14 +348,15 @@ def run_gui():
 
     tk.Label(
         hdr,
-        text="⚡ AUTO RENAME",
+        text="⚡ FOLDER RENAME",
         font=("Segoe UI", 16, "bold"),
         fg=ACCENT,
         bg=BG_PANEL,
         padx=16,
     ).pack(side="left", pady=10)
 
-    folder_var = tk.StringVar(value=watch_folder)
+    folder_var = tk.StringVar(value="Chưa chọn thư mục...")
+    ui["folder_var"] = folder_var
     fl = tk.Label(
         hdr,
         textvariable=folder_var,
@@ -467,7 +370,7 @@ def run_gui():
 
     tk.Button(
         hdr,
-        text="📂  Đổi thư mục",
+        text="📂  Chọn thư mục",
         font=("Segoe UI", 9),
         bg=BG_BTN,
         fg=FG,
@@ -481,61 +384,20 @@ def run_gui():
     bar = tk.Frame(root, bg=BG_MAIN, pady=6)
     bar.pack(fill="x", padx=12)
 
-    mode_var = tk.StringVar(value="◉  AUTO  ON")
-
-    def toggle_auto(_event=None):
-        global auto_mode
-        auto_mode = not auto_mode
-        if auto_mode:
-            mode_var.set("◉  AUTO  ON")
-            mode_btn.config(bg=BG_AUTO, fg="white")
-            status_mode.config(text="● AUTO", fg=SUCCESS)
-            log("🟢  AUTO on", "info")
-        else:
-            mode_var.set("◎  AUTO  OFF")
-            mode_btn.config(bg=BG_BTN, fg=DIM)
-            status_mode.config(text="○ MANUAL", fg=WARN)
-            log("🟡  MANUAL on", "info")
-
-    mode_btn = tk.Button(
+    run_btn = tk.Button(
         bar,
-        textvariable=mode_var,
-        font=("Segoe UI", 10, "bold"),
-        bg=BG_AUTO,
+        text="▶  RUN",
+        font=("Segoe UI", 11, "bold"),
+        bg=BG_RUN,
         fg="white",
         relief="flat",
-        padx=14,
-        pady=4,
+        padx=24,
+        pady=6,
         cursor="hand2",
-        command=toggle_auto,
+        command=start_run,
     )
-    mode_btn.pack(side="left", padx=(0, 8))
-
-    tk.Button(
-        bar,
-        text="✦  Album kế tiếp  [R / Z]",
-        font=("Segoe UI", 10, "bold"),
-        bg=BG_MANU,
-        fg="white",
-        relief="flat",
-        padx=14,
-        pady=4,
-        cursor="hand2",
-        command=manual_process,
-    ).pack(side="left", padx=(0, 8))
-
-    tk.Button(
-        bar,
-        text="⏩  Xử lý tất cả",
-        font=("Segoe UI", 10),
-        bg=BG_BTN,
-        fg=FG,
-        relief="flat",
-        padx=12,
-        pady=4,
-        cursor="hand2",
-        command=process_all_now,
-    ).pack(side="left", padx=(0, 8))
+    run_btn.pack(side="left", padx=(0, 8))
+    ui["run_btn"] = run_btn
 
     tk.Button(
         bar,
@@ -568,7 +430,9 @@ def run_gui():
         highlightthickness=0,
         activestyle="none",
     )
-    sb = tk.Scrollbar(lf, orient="vertical", command=listbox.yview, bg=BG_PANEL, troughcolor=BG_LOG, width=10)
+    sb = tk.Scrollbar(
+        lf, orient="vertical", command=listbox.yview, bg=BG_PANEL, troughcolor=BG_LOG, width=10
+    )
     listbox.config(yscrollcommand=sb.set)
     sb.pack(side="right", fill="y")
     listbox.pack(fill="both", expand=True)
@@ -586,14 +450,19 @@ def run_gui():
     sbar.pack(fill="x", side="bottom")
     sbar.pack_propagate(False)
 
-    status_mode = tk.Label(
-        sbar, text="● AUTO", font=("Segoe UI", 9, "bold"), fg=SUCCESS, bg=BG_PANEL, padx=10
-    )
-    status_mode.pack(side="left")
+    status_var = tk.StringVar(value="● Sẵn sàng")
+    tk.Label(
+        sbar,
+        textvariable=status_var,
+        font=("Segoe UI", 9, "bold"),
+        fg=DIM,
+        bg=BG_PANEL,
+        padx=10,
+    ).pack(side="left")
 
     tk.Label(
         sbar,
-        text="R/Z = album kế tiếp   |   A = auto   |   O = đổi thư mục   |   1 folder/zip = 1 album",
+        text="O = chọn thư mục   |   Enter / R = RUN   |   1 folder/zip = 1 album",
         font=("Segoe UI", 8),
         fg=DIM,
         bg=BG_PANEL,
@@ -614,39 +483,34 @@ def run_gui():
             changed = True
         if changed:
             listbox.yview_moveto(1)
+
         with album_lock:
             q_var.set(f"Hàng đợi: {len(pending_albums)}")
         cnt_var.set(f"Album: {album_counter}")
+
+        if is_running:
+            status_var.set("● Đang xử lý...")
+            run_btn.config(state="disabled", bg=BG_BTN)
+        else:
+            status_var.set("● Sẵn sàng")
+            run_btn.config(state="normal", bg=BG_RUN)
+
         root.after(80, pump)
 
     pump()
 
-    root.bind("<r>", lambda _e: manual_process())
-    root.bind("<R>", lambda _e: manual_process())
-    root.bind("<z>", lambda _e: manual_process())
-    root.bind("<Z>", lambda _e: manual_process())
-    root.bind("<a>", toggle_auto)
-    root.bind("<A>", toggle_auto)
+    root.bind("<Return>", lambda _e: start_run())
+    root.bind("<r>", lambda _e: start_run())
+    root.bind("<R>", lambda _e: start_run())
     root.bind("<o>", pick_folder)
     root.bind("<O>", pick_folder)
 
     Thread(target=album_worker, daemon=True).start()
-    Thread(target=buffer_flush, daemon=True).start()
-    Thread(target=folder_scanner, daemon=True).start()
 
-    try:
-        os.makedirs(watch_folder, exist_ok=True)
-    except Exception:
-        watch_folder = os.getcwd()
-        folder_var.set(watch_folder)
-    start_observer(watch_folder)
-    log(f"👁  Theo dõi: {watch_folder}", "info")
-    log("📌  Mỗi folder hoặc zip = 1 album — giải nén → rename → cut ra thư mục gốc", "info")
+    log("📌  Chọn thư mục → bấm RUN để xử lý", "info")
+    log("📌  Giải nén zip → rename media → cut ra thư mục gốc → xóa folder/zip", "info")
 
     root.mainloop()
-    if observer_ref["obs"]:
-        observer_ref["obs"].stop()
-        observer_ref["obs"].join()
 
 
 if __name__ == "__main__":
